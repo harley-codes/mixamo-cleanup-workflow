@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -84,34 +85,49 @@ def rename_anim_stacks(scene, base_name: str) -> list:
     return new_names
 
 
-def clean_fbx_file(path: Path, anim_stack_name: str) -> dict:
+def clean_fbx_file(src_path: Path, dest_path: Path, anim_stack_name: str) -> dict:
+    """Import from a throwaway temp copy of src_path (never dest_path) so that
+    if the FBX SDK extracts embedded textures to a "<name>.fbm" folder during
+    import - which it does unconditionally, next to whatever path it opens,
+    regardless of any IOSettings - that folder lands in a temp dir instead of
+    the destination folder. The SDK reads texture bytes back from that
+    extracted .fbm folder lazily at export time (it doesn't keep them in
+    memory), so the temp dir - and thus the extracted files - must still
+    exist when Export() runs; only delete it after Export() returns. With
+    EXP_FBX_EMBEDDED set, that re-embeds the media into dest_path itself."""
     manager = fbx.FbxManager.Create()
     try:
         ios = fbx.FbxIOSettings.Create(manager, fbx.IOSROOT)
         manager.SetIOSettings(ios)
 
-        importer = fbx.FbxImporter.Create(manager, "")
-        if not importer.Initialize(str(path), -1, manager.GetIOSettings()):
-            raise RuntimeError(
-                f"Failed to open {path}: {importer.GetStatus().GetErrorString()}"
-            )
-        file_format = importer.GetFileFormat()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir) / src_path.name
+            shutil.copy2(src_path, tmp_path)
 
-        scene = fbx.FbxScene.Create(manager, "scene")
-        importer.Import(scene)
-        importer.Destroy()
+            importer = fbx.FbxImporter.Create(manager, "")
+            if not importer.Initialize(str(tmp_path), -1, manager.GetIOSettings()):
+                raise RuntimeError(
+                    f"Failed to open {src_path}: {importer.GetStatus().GetErrorString()}"
+                )
+            file_format = importer.GetFileFormat()
 
-        count = {"renamed": 0}
-        strip_mixamo_prefix(scene.GetRootNode(), count)
-        new_stack_names = rename_anim_stacks(scene, anim_stack_name)
+            scene = fbx.FbxScene.Create(manager, "scene")
+            importer.Import(scene)
+            importer.Destroy()
 
-        exporter = fbx.FbxExporter.Create(manager, "")
-        if not exporter.Initialize(str(path), file_format, manager.GetIOSettings()):
-            raise RuntimeError(
-                f"Failed to save {path}: {exporter.GetStatus().GetErrorString()}"
-            )
-        exporter.Export(scene)
-        exporter.Destroy()
+            count = {"renamed": 0}
+            strip_mixamo_prefix(scene.GetRootNode(), count)
+            new_stack_names = rename_anim_stacks(scene, anim_stack_name)
+
+            ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+
+            exporter = fbx.FbxExporter.Create(manager, "")
+            if not exporter.Initialize(str(dest_path), file_format, manager.GetIOSettings()):
+                raise RuntimeError(
+                    f"Failed to save {dest_path}: {exporter.GetStatus().GetErrorString()}"
+                )
+            exporter.Export(scene)
+            exporter.Destroy()
 
         return {"bones": count["renamed"], "stack_names": new_stack_names}
     finally:
@@ -158,12 +174,11 @@ def clean_folder(source: Path, dest: Path, clean_existing: bool) -> None:
 
             src_file = Path(src_dir) / filename
             dest_file = dest_dir / final_name
-            shutil.copy2(src_file, dest_file)
             total_files += 1
 
-            if dest_file.suffix.lower() == ".fbx":
+            if src_file.suffix.lower() == ".fbx":
                 anim_stack_name = dest_file.stem.lower()
-                result = clean_fbx_file(dest_file, anim_stack_name)
+                result = clean_fbx_file(src_file, dest_file, anim_stack_name)
                 total_bones_renamed += result["bones"]
                 total_stacks_renamed += len(result["stack_names"])
                 stacks_desc = ", ".join(result["stack_names"]) or "none"
@@ -173,6 +188,7 @@ def clean_folder(source: Path, dest: Path, clean_existing: bool) -> None:
                     f"anim stack(s) -> {stacks_desc})"
                 )
             else:
+                shutil.copy2(src_file, dest_file)
                 print(f"  {filename} -> {final_name}")
 
     print(

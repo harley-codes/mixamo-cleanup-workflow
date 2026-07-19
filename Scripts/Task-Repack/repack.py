@@ -18,6 +18,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -52,11 +53,17 @@ _ensure_fbx_available()
 
 import fbx  # noqa: E402  (deferred until _ensure_fbx_available confirms availability)
 
+from naming import to_snake_pascal_case  # noqa: E402
+
 ANIM_PROPERTIES = ("LclTranslation", "LclRotation", "LclScaling")
 ANIM_CHANNELS = ("X", "Y", "Z")
 
 
 def open_scene(manager, path: Path):
+    """path is opened as-is - callers must never pass a path inside a source
+    folder that must stay untouched, since the FBX SDK unconditionally
+    extracts any embedded media to a "<name>.fbm" folder next to whatever
+    path it opens, at import time. Pass a throwaway temp copy instead."""
     importer = fbx.FbxImporter.Create(manager, "")
     if not importer.Initialize(str(path), -1, manager.GetIOSettings()):
         raise RuntimeError(
@@ -99,9 +106,12 @@ def copy_curves(src_node, dst_node, src_layer, dst_layer) -> bool:
 
 
 def merge_animation_file(
-    manager, model_scene, model_node_index: dict, anim_path: Path, used_stack_names: set
+    manager, model_scene, model_node_index: dict, anim_src_path: Path, tmp_dir: Path, used_stack_names: set
 ) -> dict:
-    anim_scene, _ = open_scene(manager, anim_path)
+    tmp_anim_subdir = Path(tempfile.mkdtemp(dir=tmp_dir))
+    tmp_anim_path = tmp_anim_subdir / anim_src_path.name
+    shutil.copy2(anim_src_path, tmp_anim_path)
+    anim_scene, _ = open_scene(manager, tmp_anim_path)
     try:
         stack_criteria = fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
         layer_criteria = fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId)
@@ -181,7 +191,8 @@ def main() -> None:
     if not anim_files:
         raise SystemExit(f"No .fbx files found in {animations_dir}")
 
-    dest_dir = PROJECT_ROOT / "Repack" / resolve_repack_name(model_path, animations_dir)
+    repack_name = resolve_repack_name(model_path, animations_dir)
+    dest_dir = PROJECT_ROOT / "Repack" / repack_name
     if dest_dir.exists():
         if not args.clean_existing:
             raise SystemExit(
@@ -191,8 +202,8 @@ def main() -> None:
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True)
 
-    dest_model_path = dest_dir / model_path.name
-    shutil.copy2(model_path, dest_model_path)
+    dest_model_name = f"{to_snake_pascal_case(repack_name)}{model_path.suffix.lower()}"
+    dest_model_path = dest_dir / dest_model_name
 
     print(f"Model:       {model_path}")
     print(f"Animations:  {animations_dir}  ({len(anim_files)} file(s))")
@@ -203,37 +214,52 @@ def main() -> None:
         ios = fbx.FbxIOSettings.Create(manager, fbx.IOSROOT)
         manager.SetIOSettings(ios)
 
-        model_scene, model_file_format = open_scene(manager, dest_model_path)
-        model_node_index = index_nodes_by_name(model_scene.GetRootNode())
+        # Everything is imported from throwaway temp copies (never the source
+        # model/animation files, never dest_model_path) because the FBX SDK
+        # unconditionally extracts embedded media to a "<name>.fbm" folder
+        # next to whatever path it opens, at import time. That folder must
+        # still exist when we export with EXP_FBX_EMBEDDED below - the SDK
+        # reads texture bytes back from it lazily rather than keeping them in
+        # memory - so the whole merge+export happens inside this tempdir's
+        # lifetime.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_dir_path = Path(tmp_dir)
+            tmp_model_path = tmp_dir_path / model_path.name
+            shutil.copy2(model_path, tmp_model_path)
 
-        model_stack_criteria = fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
-        used_stack_names = {
-            model_scene.GetSrcObject(model_stack_criteria, i).GetName()
-            for i in range(model_scene.GetSrcObjectCount(model_stack_criteria))
-        }
+            model_scene, model_file_format = open_scene(manager, tmp_model_path)
+            model_node_index = index_nodes_by_name(model_scene.GetRootNode())
 
-        total_stacks = 0
-        for anim_path in anim_files:
-            result = merge_animation_file(
-                manager, model_scene, model_node_index, anim_path, used_stack_names
-            )
-            total_stacks += len(result["stacks"])
-            stacks_desc = ", ".join(result["stacks"]) or "none"
-            print(f"  {anim_path.name} -> anim stack(s) [{stacks_desc}], {result['bones']} bone(s) keyed")
-            if result["stacks"] and result["bones"] == 0:
-                print(
-                    f"    ! WARNING: 0 bones matched for {anim_path.name} - "
-                    "model and animation skeletons may not share bone names "
-                    "(has this pack been through Task-Cleanup?)"
+            model_stack_criteria = fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId)
+            used_stack_names = {
+                model_scene.GetSrcObject(model_stack_criteria, i).GetName()
+                for i in range(model_scene.GetSrcObjectCount(model_stack_criteria))
+            }
+
+            total_stacks = 0
+            for anim_path in anim_files:
+                result = merge_animation_file(
+                    manager, model_scene, model_node_index, anim_path, tmp_dir_path, used_stack_names
                 )
+                total_stacks += len(result["stacks"])
+                stacks_desc = ", ".join(result["stacks"]) or "none"
+                print(f"  {anim_path.name} -> anim stack(s) [{stacks_desc}], {result['bones']} bone(s) keyed")
+                if result["stacks"] and result["bones"] == 0:
+                    print(
+                        f"    ! WARNING: 0 bones matched for {anim_path.name} - "
+                        "model and animation skeletons may not share bone names "
+                        "(has this pack been through Task-Cleanup?)"
+                    )
 
-        exporter = fbx.FbxExporter.Create(manager, "")
-        if not exporter.Initialize(str(dest_model_path), model_file_format, manager.GetIOSettings()):
-            raise RuntimeError(
-                f"Failed to save {dest_model_path}: {exporter.GetStatus().GetErrorString()}"
-            )
-        exporter.Export(model_scene)
-        exporter.Destroy()
+            ios.SetBoolProp(fbx.EXP_FBX_EMBEDDED, True)
+
+            exporter = fbx.FbxExporter.Create(manager, "")
+            if not exporter.Initialize(str(dest_model_path), model_file_format, manager.GetIOSettings()):
+                raise RuntimeError(
+                    f"Failed to save {dest_model_path}: {exporter.GetStatus().GetErrorString()}"
+                )
+            exporter.Export(model_scene)
+            exporter.Destroy()
     finally:
         manager.Destroy()
 
