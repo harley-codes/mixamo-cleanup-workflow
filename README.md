@@ -1,4 +1,4 @@
-# New Mixamo Workflow
+# Mixamo Cleanup Workflow
 
 An asset pipeline for cleaning up and repacking [Mixamo](https://www.mixamo.com/)
 animation and model FBX exports. Mixamo exports come with messy file names,
