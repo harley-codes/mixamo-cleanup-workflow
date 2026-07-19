@@ -1,0 +1,14 @@
+# FBX assets - never commit binary animation/model exports
+*.fbx
+
+# Python
+__pycache__/
+*.pyc
+
+# Auto-detected/cached FBX SDK interpreter path (machine-specific, regenerated
+# automatically by Scripts/Common/fbx_sdk.py on first run)
+Scripts/Common/sdk_config.json
+
+# Claude Code settings - both are local/session-specific on this machine
+.claude/settings.json
+.claude/settings.local.json
